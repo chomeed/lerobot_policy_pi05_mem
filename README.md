@@ -53,35 +53,12 @@ masks, and both branches are summed into the residual stream:
             layer_norm2 → MLP → + residual   (unchanged from SigLIP)
 ```
 
-The two masks route information in orthogonal directions (toy case, T=3 frames
-× P=4 patches; ■ = can attend, · = blocked; rows = query, cols = key):
-
-```
- SPATIAL (every layer)               TEMPORAL (interleaved layers)
- "my own frame, all patches"         "my patch position, past+current frames"
-
-        f0   f1   f2                       f0   f1   f2
-      p0123 p0123 p0123                  p0123 p0123 p0123
-f0 p0 ■■■■ ···· ····                f0 p0 ■··· ···· ····
-   p1 ■■■■ ···· ····                   p1 ·■·· ···· ····
-   p2 ■■■■ ···· ····                   p2 ··■· ···· ····
-   p3 ■■■■ ···· ····                   p3 ···■ ···· ····
-f1 p0 ···· ■■■■ ····                f1 p0 ■··· ■··· ····
-   p1 ···· ■■■■ ····                   p1 ·■·· ·■·· ····
-   p2 ···· ■■■■ ····                   p2 ··■· ··■· ····
-   p3 ···· ■■■■ ····                   p3 ···■ ···■ ····
-f2 p0 ···· ···· ■■■■                f2 p0 ■··· ■··· ■···
-   p1 ···· ···· ■■■■                   p1 ·■·· ·■·· ·■··
-   p2 ···· ···· ■■■■                   p2 ··■· ··■· ··■·
-   p3 ···· ···· ■■■■                   p3 ···■ ···■ ···■
- (block-diagonal:                    (causal diagonal stripes:
-  frames never mix)                   patch p ↔ patch p, t_k ≤ t_q)
-```
-
-Spatial attention moves information *within* a frame; temporal attention moves
-it *along time* through a single patch position, causally (frame `f2` can read
-`f0`/`f1` at the same position, never the reverse). After the last layer, only
-the current frame's patches are handed to the rest of PI05.
+The two masks route information in orthogonal directions: spatial attention
+moves information *within* a frame (all patches of the same timestep), while
+temporal attention moves it *along time* through a single patch position,
+causally — the current frame can read past frames at the same position, never
+the reverse. After the last layer, only the current frame's patches are handed
+to the rest of PI05. See the mask visualizations below.
 
 ## Attention masks
 
