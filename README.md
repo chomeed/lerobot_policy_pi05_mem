@@ -21,6 +21,32 @@ from lerobot_policy_pi05_mem.modeling_pi05_mem import PI05MemPolicy
 
 ![History grid](media/history_grid.png)
 
+## Where the frame history comes from
+
+The temporal vision tower always consumes `n_obs_steps` frames per camera,
+spaced `stride` frames apart (defaults: 6 frames, stride 15 → offsets
+`[-75, -60, -45, -30, -15, 0]`). Who assembles that history differs between
+training and inference:
+
+- **Training** — `observation_delta_indices` on the config is picked up by
+  LeRobot's dataset factory, so the *dataloader* delivers images as
+  `(B, T, C, H, W)`. Near an episode start, out-of-range offsets are clamped
+  to the first frame.
+- **Inference / eval** — environments only ever return the current frame, and
+  `lerobot-eval` does no history stacking of its own. `PI05MemPolicy`
+  therefore keeps an internal per-camera buffer of the last
+  `(n_obs_steps-1)·stride + 1` frames (on CPU) and rebuilds the
+  `(B, T, C, H, W)` history on every `select_action` /
+  `predict_action_chunk` call. Until the buffer warms up, missing history is
+  padded by repeating the oldest frame — matching the dataset's
+  episode-start clamping. `reset()` clears the buffer between episodes.
+
+> **Caveat:** at inference the stride is counted in *policy calls* (env
+> steps), while in training it is counted in *dataset frames*. The two match
+> only when the eval env's control rate equals the training dataset's fps.
+> If they differ, the history spans a different wall-clock window than the
+> model was trained on.
+
 ## Interleaved temporal attention
 
 The SigLIP vision tower runs over a short frame history. Tokens from all frames

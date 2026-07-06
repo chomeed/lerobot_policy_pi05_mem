@@ -1,4 +1,5 @@
 import math
+from collections import deque
 
 import torch
 from transformers import SiglipVisionModel
@@ -238,6 +239,63 @@ class PI05MemPolicy(PI05Policy):
             self.model.paligemma_with_expert.paligemma.model.vision_tower,
             num_frames=config.n_obs_steps,
         )
+
+        self._image_history: dict[str, deque] = {}
+
+    def reset(self):
+        super().reset()
+        self._image_history = {}
+
+    def _stack_image_history(self, batch):
+        """
+        Inference-side counterpart of observation_delta_indices: the env only
+        ever hands over the current frame, so the policy itself must buffer
+        frames across steps and rebuild the (B, T, C, H, W) history the
+        temporal vision tower was trained on.
+
+        Every call records the incoming (B, C, H, W) frame per camera, then
+        replaces it with n_obs_steps frames sampled `stride` steps apart.
+        Before the buffer is full, out-of-range offsets clamp to the oldest
+        frame — the same start-of-episode padding the dataset applies to
+        out-of-range delta timestamps. Buffers live on CPU so long histories
+        ((n_obs_steps-1)*stride + 1 frames per camera) don't sit in GPU memory.
+
+        Must be called exactly once per env step. No-op during training,
+        where the dataset already delivers (B, T, C, H, W).
+        """
+        history_len = (self.config.n_obs_steps - 1) * self.config.stride + 1
+        batch = {**batch}
+        for key in self.config.image_features:
+            img = batch.get(key)
+            if img is None or img.dim() != 4:
+                continue
+            buf = self._image_history.get(key)
+            if buf is None or (len(buf) > 0 and buf[-1].shape != img.shape):
+                buf = deque(maxlen=history_len)
+                self._image_history[key] = buf
+            buf.append(img.detach().to("cpu"))
+            frames = []
+            for i in range(self.config.n_obs_steps):
+                offset = (self.config.n_obs_steps - 1 - i) * self.config.stride
+                frames.append(buf[max(len(buf) - 1 - offset, 0)])
+            batch[key] = torch.stack(frames, dim=1).to(device=img.device, dtype=img.dtype)
+        return batch
+
+    @torch.no_grad()
+    def select_action(self, batch):
+        return super().select_action(self._stack_image_history(batch))
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch, **kwargs):
+        # Reached with single-frame images only when called directly (e.g. an
+        # RTC/async runner) — select_action already stacked to (B, T, ...) and
+        # dim-4 keys are then absent, so this never double-records a frame.
+        if any(
+            (img := batch.get(key)) is not None and img.dim() == 4
+            for key in self.config.image_features
+        ):
+            batch = self._stack_image_history(batch)
+        return super().predict_action_chunk(batch, **kwargs)
 
     def _preprocess_images(self, batch):
         """
