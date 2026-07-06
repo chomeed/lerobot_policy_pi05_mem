@@ -1,6 +1,10 @@
 # lerobot_policy_pi05_mem
 Implementing MEM from Physical Intelligence using LeRobot codebase
 
+## History grid
+
+![History grid](media/history_grid.png)
+
 ## Attention masks
 
 ### Block spatial mask
