@@ -1,6 +1,22 @@
 # lerobot_policy_pi05_mem
 Implementing MEM from Physical Intelligence using LeRobot codebase
 
+## How to use
+
+> **Prerequisite:** [LeRobot](https://github.com/huggingface/lerobot) must be installed.
+
+Install the package:
+
+```bash
+pip install -e .
+```
+
+The policy is registered under the name **`pi05_mem`**, and can be imported directly:
+
+```python
+from lerobot_policy_pi05_mem.modeling_pi05_mem import PI05MemPolicy
+```
+
 ## History grid
 
 ![History grid](media/history_grid.png)
