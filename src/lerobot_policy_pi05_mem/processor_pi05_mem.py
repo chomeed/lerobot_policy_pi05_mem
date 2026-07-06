@@ -48,6 +48,38 @@ from lerobot.utils.constants import (
 from .configuration_pi05_mem import PI05MemConfig
 
 
+@ProcessorStepRegistry.register(name="pi05_mem_collapse_state_history_processor_step")
+@dataclass
+class PI05MemCollapseStateHistoryProcessorStep(ProcessorStep):
+    """
+    observation_delta_indices gives every "observation.*" key a history; only
+    the images should keep it. Collapse the state history (B, T, D) back to
+    the current (latest) frame, BEFORE any step that consumes the state
+    (RelativeActionsProcessorStep, the tokenizer step). Single-frame state
+    (inference) passes through untouched.
+    """
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        transition = transition.copy()
+
+        observation = transition.get(TransitionKey.OBSERVATION, {})
+        state = observation.get(OBS_STATE)
+        if state is not None and state.dim() == 3:
+            observation = dict(observation)
+            observation[OBS_STATE] = state[:, -1]
+            transition[TransitionKey.OBSERVATION] = observation
+
+        return transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        """
+        This step does not alter the feature definitions.
+        """
+        return features
+
+
 @ProcessorStepRegistry.register(name="pi05_mem_prepare_state_tokenizer_processor_step")
 @dataclass
 class PI05MemPrepareStateTokenizerProcessorStep(ProcessorStep):
@@ -64,12 +96,6 @@ class PI05MemPrepareStateTokenizerProcessorStep(ProcessorStep):
         state = transition.get(TransitionKey.OBSERVATION, {}).get(OBS_STATE)
         if state is None:
             raise ValueError("State is required for PI05Mem")
-
-        # observation_delta_indices gives every "observation.*" key a history;
-        # only the images should keep it. Collapse the state history (B, T, D)
-        # back to the current (latest) frame.
-        if state.dim() == 3:
-            state = state[:, -1]
         tasks = transition.get(TransitionKey.COMPLEMENTARY_DATA, {}).get(self.task_key)
         if tasks is None:
             raise ValueError("No task found in complementary data")
@@ -145,6 +171,9 @@ def make_pi05_mem_pre_post_processors(
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),  # To mimic the same processor as pretrained one
         AddBatchDimensionProcessorStep(),
+        # must run before relative_step: both it and the tokenizer step expect
+        # single-frame state, but observation_delta_indices loads a history
+        PI05MemCollapseStateHistoryProcessorStep(),
         relative_step,
         # NOTE: NormalizerProcessorStep MUST come before PI05MemPrepareStateTokenizerProcessorStep
         # because the tokenizer step expects normalized state in [-1, 1] range for discretization

@@ -25,7 +25,8 @@ class PI05MemConfig(PI05Config):
 
         NOTE: the factory applies this to EVERY "observation.*" key, so
         observation.state also arrives with a time dimension; only the images
-        should keep it, so PI05MemPrepareStateTokenizerProcessorStep collapses
-        the state history back to the current frame.
+        should keep it, so PI05MemCollapseStateHistoryProcessorStep (the first
+        pi05_mem step in the preprocessor pipeline) collapses the state
+        history back to the current frame.
         """
         return [-(self.n_obs_steps - 1 - i) * self.stride for i in range(self.n_obs_steps)]

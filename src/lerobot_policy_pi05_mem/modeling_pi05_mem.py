@@ -238,3 +238,29 @@ class PI05MemPolicy(PI05Policy):
             self.model.paligemma_with_expert.paligemma.model.vision_tower,
             num_frames=config.n_obs_steps,
         )
+
+    def _preprocess_images(self, batch):
+        """
+        The parent's resize/normalize logic assumes (B, C, H, W); with
+        observation_delta_indices the cameras arrive as (B, T, C, H, W).
+        Flatten the history into the batch dim, run the parent unchanged,
+        then unflatten so the temporal vision tower gets (B, T, C, H, W).
+        """
+        history_shape = None
+        batch = {**batch}
+        for key in self.config.image_features:
+            img = batch.get(key)
+            if img is not None and img.dim() == 5:
+                history_shape = img.shape[:2]  # (B, T)
+                batch[key] = img.flatten(0, 1)  # (B*T, C, H, W)
+
+        images, img_masks = super()._preprocess_images(batch)
+
+        if history_shape is not None:
+            bsize, num_frames = history_shape
+            # missing-camera padding images created by the parent are
+            # ones_like(last real image), so they unflatten the same way
+            images = [img.reshape(bsize, num_frames, *img.shape[1:]) for img in images]
+            img_masks = [mask.reshape(bsize, num_frames)[:, 0] for mask in img_masks]
+
+        return images, img_masks
