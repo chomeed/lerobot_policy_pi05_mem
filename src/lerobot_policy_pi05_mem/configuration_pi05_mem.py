@@ -11,6 +11,10 @@ class PI05MemConfig(PI05Config):
     """
     n_obs_steps: int = 6  # Number of observation steps to consider for memory
     stride: int = 15      # Frames between history steps (e.g. 15 frames = 0.5 s at 30 fps)
+    fps: int = 30          # Capture rate `stride` is expressed in; also drives the
+                           # inference-side nearest-timestamp frame selection in
+                           # PI05MemPolicy._stack_image_history (see there for why
+                           # call-count indexing alone isn't enough).
 
     @property
     def observation_delta_indices(self) -> list[int]:

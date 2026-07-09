@@ -1,11 +1,78 @@
+import json
+import logging
 import math
-from collections import deque
+import os
+import time
+from pathlib import Path
 
 import torch
 from transformers import SiglipVisionModel
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 from .configuration_pi05_mem import PI05MemConfig
+
+_PI05_MEM_LOGGER = logging.getLogger(__name__)
+
+
+def _dump_observation_history(
+    frames: list[torch.Tensor],
+    timestamps: list[float],
+    key: str,
+    episode_idx: int,
+    call_idx: int,
+) -> None:
+    """Save the exact stacked frame history one camera saw on one inference
+    call, so you can review what the model was actually looking at.
+
+    Gated by PI05MEM_OBS_HISTORY_DIR (unset/empty = no-op, zero overhead).
+    PI05MEM_OBS_HISTORY_MAX_CALLS caps how many calls get dumped per episode
+    (default 0 = unlimited). Writes one PNG per frame plus a manifest.json
+    with each frame's wall-clock timestamp and how many seconds before the
+    current (last) frame it was captured — never raises into the inference
+    path.
+    """
+    dump_dir = os.environ.get("PI05MEM_OBS_HISTORY_DIR")
+    if not dump_dir:
+        return
+    try:
+        max_calls = int(os.environ.get("PI05MEM_OBS_HISTORY_MAX_CALLS", "0"))
+    except ValueError:
+        max_calls = 0
+    if max_calls > 0 and call_idx >= max_calls:
+        return
+    try:
+        from PIL import Image
+        import numpy as np
+
+        cam_tag = key.replace("observation.images.", "")
+        out_dir = Path(dump_dir) / f"ep{episode_idx:03d}" / f"call{call_idx:06d}" / cam_tag
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        now = timestamps[-1] if timestamps else time.time()
+        manifest = []
+        for i, (frame, ts) in enumerate(zip(frames, timestamps)):
+            t = frame.detach()
+            if t.dim() == 4:
+                t = t[0]
+            if t.dim() == 3 and t.shape[0] == 3 and t.shape[-1] != 3:
+                t = t.permute(1, 2, 0)
+            t = t.to(device="cpu", dtype=torch.float32)
+            vmax = float(t.max().item())
+            if vmax <= 1.5:
+                arr = (t * 255.0).clamp(0, 255).numpy()
+            else:
+                arr = t.clamp(0, 255).numpy()
+            arr = arr.astype(np.uint8)
+            Image.fromarray(arr).save(out_dir / f"frame{i:02d}.png")
+            manifest.append({
+                "frame_idx": i,
+                "timestamp": ts,
+                "seconds_before_current": now - ts,
+            })
+        with open(out_dir / "manifest.json", "w") as f:
+            json.dump(manifest, f, indent=2)
+    except Exception as e:
+        _PI05_MEM_LOGGER.warning("PI05Mem observation-history dump failed for %s: %s", key, e)
 
 
 def make_same_patch_temporal_causal_additive_mask(
@@ -240,11 +307,57 @@ class PI05MemPolicy(PI05Policy):
             num_frames=config.n_obs_steps,
         )
 
-        self._image_history: dict[str, deque] = {}
+        self._image_history: dict[str, list[tuple[float, torch.Tensor]]] = {}
+        self._history_call_idx = 0
+        self._history_episode_idx = -1
+        self._history_stats: dict[str, list[list[float]]] = {}
 
     def reset(self):
+        # NOTE: PI05Policy.__init__ calls self.reset() before this subclass's
+        # own __init__ body has run, so the _history_* attrs may not exist yet
+        # on the very first call — getattr defaults below cover that case.
+        self._log_history_stats_summary()
         super().reset()
         self._image_history = {}
+        self._history_call_idx = 0
+        self._history_episode_idx = getattr(self, "_history_episode_idx", -1) + 1
+        self._history_stats = {}
+
+    def _log_history_stats_summary(self):
+        """Log measured vs. target seconds-before-current for the episode
+        that just finished, so you don't have to manually diff manifest.json
+        files across calls. Gated by PI05MEM_OBS_HISTORY_STATS (independent
+        of PI05MEM_OBS_HISTORY_DIR — this doesn't write anything to disk).
+
+        Target assumes a constant capture rate of PI05MEM_OBS_HISTORY_TARGET_FPS
+        (default 30, matching this policy's usual training fps) applied to
+        stride*offset frames — see configuration_pi05_mem.observation_delta_indices.
+        """
+        if not getattr(self, "_history_stats", None):
+            return
+        try:
+            fps = float(os.environ.get("PI05MEM_OBS_HISTORY_TARGET_FPS", "30"))
+            dt = 1.0 / fps if fps > 0 else None
+        except ValueError:
+            dt = 1.0 / 30.0
+        n_obs_steps = self.config.n_obs_steps
+        stride = self.config.stride
+        targets = [(n_obs_steps - 1 - i) * stride * dt if dt else None for i in range(n_obs_steps)]
+        for key, calls in self._history_stats.items():
+            n = len(calls)
+            means = [sum(c[i] for c in calls) / n for i in range(n_obs_steps)]
+            cam = key.replace("observation.images.", "")
+            parts = []
+            for i in range(n_obs_steps):
+                tgt = targets[i]
+                if tgt is not None:
+                    parts.append(f"slot{i}: measured={means[i]:.3f}s target={tgt:.3f}s delta={means[i] - tgt:+.3f}s")
+                else:
+                    parts.append(f"slot{i}: measured={means[i]:.3f}s")
+            _PI05_MEM_LOGGER.info(
+                "PI05Mem obs-history summary ep%d cam=%s calls=%d | %s",
+                max(self._history_episode_idx, 0), cam, n, " | ".join(parts),
+            )
 
     def _stack_image_history(self, batch):
         """
@@ -253,32 +366,78 @@ class PI05MemPolicy(PI05Policy):
         frames across steps and rebuild the (B, T, C, H, W) history the
         temporal vision tower was trained on.
 
-        Every call records the incoming (B, C, H, W) frame per camera, then
-        replaces it with n_obs_steps frames sampled `stride` steps apart.
-        Before the buffer is full, out-of-range offsets clamp to the oldest
-        frame — the same start-of-episode padding the dataset applies to
-        out-of-range delta timestamps. Buffers live on CPU so long histories
-        ((n_obs_steps-1)*stride + 1 frames per camera) don't sit in GPU memory.
+        Every call records the incoming (B, C, H, W) frame per camera with
+        the wall-clock time it arrived, then fills each of the n_obs_steps
+        slots with the buffered frame whose timestamp is *nearest* the
+        target time `now - offset_frames / config.fps` — NOT the frame
+        `offset_frames`-many calls back. Early in an episode, before the
+        buffer spans the full history window, the nearest available frame
+        is simply the oldest one recorded so far — the same clamp-to-oldest
+        padding the dataset applies to out-of-range delta timestamps during
+        training, arrived at naturally instead of as a special case.
+
+        This has to be timestamp-based rather than call-count-based because
+        this method isn't guaranteed to be called at config.fps: behind the
+        async chunked policy server in particular, a new observation is only
+        pulled through once the client's local action queue drains below its
+        threshold, which can be far slower than config.fps (bursty, often a
+        few Hz). Indexing "N calls back" in that regime silently stretches
+        the intended `stride`-frames-apart spacing to several times as much
+        real time, and — since the buffer was also sized in calls — can
+        leave the oldest slot(s) clamped to the very first frame of the
+        episode long after real time has moved on. Buffers live on CPU so
+        they don't sit in GPU memory, and are pruned by age (not call count)
+        to whatever window offset_frames/config.fps can actually reach.
 
         Must be called exactly once per env step. No-op during training,
         where the dataset already delivers (B, T, C, H, W).
+
+        Set PI05MEM_OBS_HISTORY_DIR to also dump the exact per-call frame
+        stack (PNGs + timestamps) to disk — see _dump_observation_history.
+        Set PI05MEM_OBS_HISTORY_STATS=1 to accumulate measured vs. target
+        seconds-before-current and log a summary per episode on reset() —
+        see _log_history_stats_summary.
         """
-        history_len = (self.config.n_obs_steps - 1) * self.config.stride + 1
+        max_age = (self.config.n_obs_steps - 1) * self.config.stride / self.config.fps
+        # Generous margin past max_age: a frame slightly older than the oldest
+        # target can still be its nearest match when the real call rate is
+        # sparse, so don't prune anything that could still win a lookup.
+        prune_before = max_age * 2 + 1.0
         batch = {**batch}
+        dump_dir = os.environ.get("PI05MEM_OBS_HISTORY_DIR")
+        stats_enabled = os.environ.get("PI05MEM_OBS_HISTORY_STATS", "") not in ("", "0")
         for key in self.config.image_features:
             img = batch.get(key)
             if img is None or img.dim() != 4:
                 continue
             buf = self._image_history.get(key)
-            if buf is None or (len(buf) > 0 and buf[-1].shape != img.shape):
-                buf = deque(maxlen=history_len)
+            if buf is None or (len(buf) > 0 and buf[-1][1].shape != img.shape):
+                buf = []
                 self._image_history[key] = buf
-            buf.append(img.detach().to("cpu"))
+            now = time.time()
+            buf.append((now, img.detach().to("cpu")))
+            while len(buf) > 1 and now - buf[0][0] > prune_before:
+                buf.pop(0)
+
             frames = []
+            frame_ts = []
             for i in range(self.config.n_obs_steps):
-                offset = (self.config.n_obs_steps - 1 - i) * self.config.stride
-                frames.append(buf[max(len(buf) - 1 - offset, 0)])
+                target_age = (self.config.n_obs_steps - 1 - i) * self.config.stride / self.config.fps
+                target_time = now - target_age
+                ts, frame = min(buf, key=lambda entry: abs(entry[0] - target_time))
+                frames.append(frame)
+                frame_ts.append(ts)
+            if stats_enabled:
+                self._history_stats.setdefault(key, []).append([now - ts for ts in frame_ts])
+            if dump_dir:
+                _dump_observation_history(
+                    frames, frame_ts, key,
+                    episode_idx=max(self._history_episode_idx, 0),
+                    call_idx=self._history_call_idx,
+                )
             batch[key] = torch.stack(frames, dim=1).to(device=img.device, dtype=img.dtype)
+        if dump_dir:
+            self._history_call_idx += 1
         return batch
 
     @torch.no_grad()
